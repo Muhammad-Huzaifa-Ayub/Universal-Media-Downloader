@@ -610,35 +610,126 @@ def scan_html_for_media(page_url: str) -> Tuple[List[str], List[str]]:
 # Cookie options helper (cookies.txt)
 # ------------------------------------
 def get_cookies_opts() -> dict:
-    candidates = [Path.cwd() / "cookies.txt", Path.cwd() / "yt_cookies.txt"]
+    candidates = [
+        Path.cwd() / "cookies.txt",
+        Path.cwd() / "yt_cookies.txt",
+    ]
+
     for c in candidates:
         if c.exists():
             return {"cookiefile": str(c)}
-    # also allow env override
+
     env = os.getenv("YDLP_COOKIEFILE") or os.getenv("YT_COOKIES")
     if env and Path(env).exists():
         return {"cookiefile": env}
+
     return {}
+
+def get_ytdlp_common_opts(url: str) -> dict:
+    """
+    Return yt-dlp options that should be applied consistently
+    to probing and downloading.
+
+    YouTube requires:
+      - Node.js JS runtime
+      - EJS GitHub remote component
+      - Chrome browser cookies
+
+    Non-YouTube URLs receive no special YouTube options.
+    """
+
+    base = url.split("?", 1)[0].lower()
+
+    is_youtube = (
+        "youtube.com/" in base
+        or "youtu.be/" in base
+        or "youtube-nocookie.com/" in base
+    )
+
+    if not is_youtube:
+        return {}
+
+    return {
+        "js_runtimes": {
+            "node": {
+                "path": "node",
+            }
+        },
+        "remote_components": {
+            "ejs:github": {},
+        },
+        "cookiesfrombrowser": ("chrome",),
+    }
 
 # ------------------------------------
 # Check if URL supported by yt-dlp (probe)
 # ------------------------------------
-def is_supported_by_ytdlp(url: str, cookies_opts: dict = {}) -> Tuple[bool, Optional[dict]]:
+def is_supported_by_ytdlp(
+    url: str,
+    cookies_opts: dict = None
+) -> Tuple[bool, Optional[dict]]:
+    """
+    Probe a URL with yt-dlp without downloading it.
+
+    YouTube automatically receives the same Node/EJS/Chrome-cookie
+    configuration that is used by the actual downloader.
+    """
+
     logger = YTDLPLogger()
-    opts = {"quiet": True, "logger": logger}
+
+    opts = {
+        "quiet": True,
+        "logger": logger,
+    }
+
+    # Preserve explicit cookies.txt / yt_cookies.txt support.
     opts.update(cookies_opts or {})
+
+    # Add YouTube-specific configuration when appropriate.
+    opts.update(get_ytdlp_common_opts(url))
+
     try:
         with YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            extractor = info.get("extractor") or info.get("extractor_key") or info.get("ie_key")
+            info = ydl.extract_info(
+                url,
+                download=False
+            )
+
+            if not info:
+                return False, None
+
+            extractor = (
+                info.get("extractor")
+                or info.get("extractor_key")
+                or info.get("ie_key")
+            )
+
+            # Generic extractor means yt-dlp did not identify
+            # the actual website/platform.
             if extractor and "generic" in str(extractor).lower():
                 return False, info
+
+            # A normal supported extractor should expose formats
+            # or playlist/entry information.
             if info.get("formats") or info.get("entries"):
                 return True, info
+
             return False, info
+
     except Exception as e:
-        log.debug("is_supported_by_ytdlp probe error: %s", e)
+        # Show the actual reason instead of silently hiding it.
+        log.exception(
+            "is_supported_by_ytdlp probe failed for %s",
+            url
+        )
+
+        print(
+            f"\n[yt-dlp probe error] "
+            f"{type(e).__name__}: {e}\n"
+        )
+
         return False, None
+
 
 # ------------------------------------
 # Verbose debug runner for yt-dlp (only on error)
@@ -658,215 +749,576 @@ def create_verbose_log(url: str, reason: str = None) -> Path:
 # ------------------------------------
 # Core: download with yt-dlp, robust fallback & multiple player_client tries
 # ------------------------------------
-def download_video_with_yt_dlp(url: str, out_dir: Path, probe_info: Optional[dict]=None, batch_mode: bool=False) -> Optional[Path]:
+
+def download_video_with_yt_dlp(
+    url: str,
+    out_dir: Path,
+    probe_info: Optional[dict] = None,
+    batch_mode: bool = False
+) -> Optional[Path]:
+    """
+    Download a video using yt-dlp with retries, format selection,
+    YouTube-specific JS/cookie support, FFmpeg merging, and
+    final-file detection.
+    """
+
     out_dir.mkdir(parents=True, exist_ok=True)
+
     cookies_opts = get_cookies_opts()
     logger = YTDLPLogger()
 
-    # if direct media (non-youtube) with extension, use direct stream
+    base = url.split("?", 1)[0].lower()
+
+    is_youtube = (
+        "youtube.com/" in base
+        or "youtu.be/" in base
+        or "youtube-nocookie.com/" in base
+    )
+
+    # ---------------------------------------------------------
+    # Direct media URL
+    # ---------------------------------------------------------
     ulower = url.lower()
-    if any(ulower.endswith(ext) for ext in (".mp4", ".webm", ".mkv", ".mov")) and ("youtube.com" not in ulower and "youtu.be" not in ulower):
-        dest = direct_stream_download(url, out_dir=out_dir, max_retries=3)
+
+    if (
+        any(
+            ulower.endswith(ext)
+            for ext in (".mp4", ".webm", ".mkv", ".mov")
+        )
+        and "youtube.com" not in ulower
+        and "youtu.be" not in ulower
+    ):
+        dest = direct_stream_download(
+            url,
+            out_dir=out_dir,
+            max_retries=3
+        )
+
         if dest:
-            elapsed = _DOWNLOAD_ELAPSED.get(str(dest)) or _DOWNLOAD_ELAPSED.get(dest.name)
-            print_and_log_summary(dest, {}, elapsed_seconds=elapsed, source_url=url)
+            elapsed = (
+                _DOWNLOAD_ELAPSED.get(str(dest))
+                or _DOWNLOAD_ELAPSED.get(dest.name)
+            )
+
+            print_and_log_summary(
+                dest,
+                {},
+                elapsed_seconds=elapsed,
+                source_url=url
+            )
+
             return dest
 
-    # probe if needed
+    # ---------------------------------------------------------
+    # Probe if caller did not already provide metadata
+    # ---------------------------------------------------------
     info = probe_info
+
     if info is None:
+        probe_opts = {
+            "quiet": True,
+            "logger": logger,
+        }
+
+        # Explicit cookies.txt / yt_cookies.txt
+        probe_opts.update(cookies_opts)
+
+        # YouTube Node/EJS/Chrome configuration
+        probe_opts.update(
+            get_ytdlp_common_opts(url)
+        )
+
         try:
-            with YoutubeDL({"quiet": True, "logger": logger, **cookies_opts}) as ydl_probe:
-                info = ydl_probe.extract_info(url, download=False)
+            with YoutubeDL(probe_opts) as ydl_probe:
+                info = ydl_probe.extract_info(
+                    url,
+                    download=False
+                )
+
         except Exception as e:
-            log.debug("probe failed: %s", e)
+            log.exception(
+                "yt-dlp internal probe failed for %s",
+                url
+            )
+
             info = None
 
-    # choose format if interactive
-    fmt = None
-    if info and info.get("formats") and not batch_mode:
+    # ---------------------------------------------------------
+    # Interactive format selection
+    # ---------------------------------------------------------
+    if (
+        info
+        and info.get("formats")
+        and not batch_mode
+    ):
         fmt = choose_quality_menu(info)
+
     else:
-        fmt = "bestvideo+bestaudio/best"
+        # Good automatic default:
+        # prefer MP4 video + M4A audio, then combined MP4,
+        # then any available format.
+        fmt = "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b"
 
-    user_chosen_format = bool(fmt and fmt != "bestvideo+bestaudio/best" and not batch_mode)
+    user_chosen_format = bool(
+        fmt
+        and not batch_mode
+        and fmt != "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b"
+    )
 
-    # out template - ensure downloads primarily go to out_dir
+    # ---------------------------------------------------------
+    # Output template
+    # ---------------------------------------------------------
     out_template = "%(title)s.%(id)s.%(ext)s"
 
     base_opts = {
         "outtmpl": str(out_dir / out_template),
+
+        # Don't accidentally download playlists when a single
+        # video URL is provided.
         "noplaylist": True,
+
+        # Merge separate video/audio into MP4 when possible.
         "merge_output_format": "mp4",
+
+        # Compact progress callback.
         "progress_hooks": [progress_hook],
+
+        # Keep terminal output controlled.
         "quiet": True,
         "no_warnings": True,
+
+        # Resume partial downloads.
         "continuedl": True,
+
+        # Fragment/network resilience.
         "concurrent_fragment_downloads": 10,
         "http_chunk_size": 5 * 1024 * 1024,
         "retries": 10,
         "fragment_retries": 10,
         "socket_timeout": 30,
         "buffersize": 1024 * 512,
-        "nooverwrites": (not FORCE_OVERWRITE) and (not user_chosen_format),
-        "overwrites": FORCE_OVERWRITE or user_chosen_format,
+
+        # Existing overwrite behavior.
+        "nooverwrites": (
+            (not FORCE_OVERWRITE)
+            and (not user_chosen_format)
+        ),
+        "overwrites": (
+            FORCE_OVERWRITE
+            or user_chosen_format
+        ),
+
         "logger": logger,
     }
+
     if fmt:
         base_opts["format"] = fmt
+
+    # Preserve explicit cookie-file support.
     base_opts.update(cookies_opts)
 
-    # enhance headers / spoofing
+    # ---------------------------------------------------------
+    # YouTube-specific configuration
+    #
+    # This exactly matches the configuration that worked in
+    # your successful standalone yt-dlp Python test.
+    # ---------------------------------------------------------
+    base_opts.update(
+        get_ytdlp_common_opts(url)
+    )
+
+    # ---------------------------------------------------------
+    # HTTP headers / referer
+    # ---------------------------------------------------------
     try:
         parsed = urlparse(url)
         referer = f"{parsed.scheme}://{parsed.netloc}"
-        base_opts.setdefault("http_headers", {})
-        for k,v in get_headers(referer).items():
+
+        base_opts.setdefault(
+            "http_headers",
+            {}
+        )
+
+        for k, v in get_headers(referer).items():
             base_opts["http_headers"].setdefault(k, v)
+
     except Exception:
         referer = None
 
-    # list of extractor_args player_client variants to try (None tries default)
-    player_variants = [
-        None,
-        {"youtube": ["player_client=android"]},
-        {"youtube": ["player_client=android_embed"]},
-        {"youtube": ["player_client=web"]},
-        {"youtube": ["player_client=safari"]},
-        {"youtube": ["player_client=tv"]},
-        {"youtube": ["player_client=default"]},
-    ]
+    # ---------------------------------------------------------
+    # YouTube player-client fallback variants
+    # ---------------------------------------------------------
+    if is_youtube:
+        player_variants = [
+            None,
+            {"youtube": ["player_client=android"]},
+            {"youtube": ["player_client=android_embed"]},
+            {"youtube": ["player_client=web"]},
+            {"youtube": ["player_client=safari"]},
+            {"youtube": ["player_client=tv"]},
+            {"youtube": ["player_client=default"]},
+        ]
+    else:
+        # Non-YouTube sites don't need YouTube-specific
+        # extractor variants.
+        player_variants = [None]
 
     last_exception = None
+
+    # ---------------------------------------------------------
+    # Try each extraction variant
+    # ---------------------------------------------------------
     for variant in player_variants:
+
         opts = dict(base_opts)
+
         if variant:
             opts["extractor_args"] = variant
+
         try:
-            log.debug("Trying yt-dlp with extractor_args=%s", variant)
+            log.debug(
+                "Trying yt-dlp with extractor_args=%s",
+                variant
+            )
+
             start = time.time()
             info2 = None
             final_path = None
 
+            # -------------------------------------------------
+            # Actual download
+            # -------------------------------------------------
             with YoutubeDL(opts) as ydl:
-                try:
-                    info2 = ydl.extract_info(url, download=True)
-                except Exception as e:
-                    # capture and try next variant
-                    last_exception = e
-                    log.debug("yt-dlp threw while extracting (variant=%s): %s", variant, e)
-                    raise e
 
-                # try prepare_filename to get predicted path
                 try:
-                    predicted = None
-                    try:
-                        predicted = ydl.prepare_filename(info2)
-                    except Exception:
-                        predicted = None
-                    if predicted:
-                        cand = Path(predicted)
-                        if cand.exists():
-                            final_path = cand
-                        else:
-                            # try .mp4 candidate
-                            mp4cand = cand.with_suffix(".mp4")
-                            if mp4cand.exists():
-                                final_path = mp4cand
+                    info2 = ydl.extract_info(
+                        url,
+                        download=True
+                    )
+
+                except Exception as e:
+                    last_exception = e
+
+                    log.debug(
+                        "yt-dlp extraction failed "
+                        "(variant=%s): %s",
+                        variant,
+                        e
+                    )
+
+                    raise
+
+                # -------------------------------------------------
+                # Determine expected output filename
+                # -------------------------------------------------
+                try:
+                    predicted = ydl.prepare_filename(
+                        info2
+                    )
                 except Exception:
-                    final_path = None
+                    predicted = None
+
+                if predicted:
+                    candidate = Path(predicted)
+
+                    if candidate.exists():
+                        final_path = candidate
+
+                    else:
+                        # yt-dlp may merge to .mp4
+                        mp4_candidate = candidate.with_suffix(
+                            ".mp4"
+                        )
+
+                        if mp4_candidate.exists():
+                            final_path = mp4_candidate
 
             elapsed = time.time() - start
 
-            # If final_path not found, attempt to find most-recent candidate in out_dir
-            if not final_path or not final_path.exists():
+            # -------------------------------------------------
+            # If the expected filename wasn't found, look for
+            # recently created files in the output directory.
+            # -------------------------------------------------
+            if (
+                not final_path
+                or not final_path.exists()
+            ):
                 candidates = []
+
                 try:
-                    threshold = time.time() - 900  # last 15 minutes
+                    threshold = time.time() - 900
+
                     for f in out_dir.iterdir():
+
                         if not f.is_file():
                             continue
-                        # skip tiny files
+
+                        # Ignore tiny/incomplete files.
                         if f.stat().st_size < 512:
                             continue
+
                         if f.stat().st_mtime >= threshold:
-                            candidates.append((f.stat().st_mtime, f))
+                            candidates.append(
+                                (
+                                    f.stat().st_mtime,
+                                    f
+                                )
+                            )
+
                     if candidates:
-                        candidates.sort(reverse=True)
-                        # prefer file that contains video id
+                        candidates.sort(
+                            reverse=True
+                        )
+
                         chosen = None
-                        vid_id = (info2.get("id") if info2 else None) or (info.get("id") if info else None)
-                        title = (info2.get("title") if info2 else None) or (info.get("title") if info else None)
+
+                        vid_id = (
+                            (info2.get("id") if info2 else None)
+                            or
+                            (info.get("id") if info else None)
+                        )
+
+                        title = (
+                            (info2.get("title") if info2 else None)
+                            or
+                            (info.get("title") if info else None)
+                        )
+
+                        # Prefer a filename containing the video ID.
                         for _, f in candidates:
-                            if vid_id and vid_id in f.name:
+
+                            if (
+                                vid_id
+                                and vid_id in f.name
+                            ):
                                 chosen = f
                                 break
-                            if title and title.split()[0] in f.name:
+
+                            # Otherwise use title's first word.
+                            if (
+                                title
+                                and title.split()[0]
+                                in f.name
+                            ):
                                 chosen = f
                                 break
+
+                        # Last resort: newest candidate.
                         if not chosen:
                             chosen = candidates[0][1]
+
                         final_path = chosen
+
                 except Exception as e:
-                    log.debug("candidate detection failed: %s", e)
+                    log.debug(
+                        "Candidate detection failed: %s",
+                        e
+                    )
+
                     final_path = None
 
-            if final_path and final_path.exists():
-                # If file is extensionless, try detect container
+            # -------------------------------------------------
+            # Finalize downloaded file
+            # -------------------------------------------------
+            if (
+                final_path
+                and final_path.exists()
+            ):
+
+                # -------------------------------------------------
+                # Extensionless file recovery
+                # -------------------------------------------------
                 if not final_path.suffix:
-                    ext = detect_container_ext(final_path)
+
+                    ext = detect_container_ext(
+                        final_path
+                    )
+
                     if ext:
-                        dest = final_path.with_name(final_path.name + ext)
-                        if dest.exists() and not FORCE_OVERWRITE:
+
+                        dest = final_path.with_name(
+                            final_path.name + ext
+                        )
+
+                        if (
+                            dest.exists()
+                            and not FORCE_OVERWRITE
+                        ):
                             dest = unique_path(dest)
+
                         try:
                             final_path.rename(dest)
                             final_path = dest
-                        except Exception as e:
-                            log.debug("rename extless failed: %s", e)
-                # Ensure final file is moved to VIDEOS_DIR
-                try:
-                    if str(VIDEOS_DIR) not in str(final_path.parent):
-                        dest = VIDEOS_DIR / final_path.name
-                        if dest.exists() and not FORCE_OVERWRITE:
-                            dest = unique_path(dest)
-                        shutil.move(str(final_path), str(dest))
-                        final_path = dest
-                except Exception:
-                    pass
 
-                # print summary and return
-                elapsed_final = _DOWNLOAD_ELAPSED.get("__session__") or _DOWNLOAD_ELAPSED.get(str(final_path)) or elapsed
-                print_and_log_summary(final_path, info2 or {}, elapsed_seconds=elapsed_final, source_url=url)
+                        except Exception as e:
+                            log.debug(
+                                "Rename extensionless file failed: %s",
+                                e
+                            )
+
+                # -------------------------------------------------
+                # Ensure final video is inside VIDEOS_DIR
+                # -------------------------------------------------
+                try:
+
+                    if (
+                        final_path.resolve()
+                        .parent != VIDEOS_DIR.resolve()
+                    ):
+
+                        dest = (
+                            VIDEOS_DIR
+                            / final_path.name
+                        )
+
+                        if (
+                            dest.exists()
+                            and not FORCE_OVERWRITE
+                        ):
+                            dest = unique_path(dest)
+
+                        shutil.move(
+                            str(final_path),
+                            str(dest)
+                        )
+
+                        final_path = dest
+
+                except Exception as e:
+                    log.debug(
+                        "Could not move final video "
+                        "to VIDEOS_DIR: %s",
+                        e
+                    )
+
+                # -------------------------------------------------
+                # Final summary
+                # -------------------------------------------------
+                elapsed_final = (
+                    _DOWNLOAD_ELAPSED.get(
+                        "__session__"
+                    )
+                    or
+                    _DOWNLOAD_ELAPSED.get(
+                        str(final_path)
+                    )
+                    or
+                    elapsed
+                )
+
+                print_and_log_summary(
+                    final_path,
+                    info2 or {},
+                    elapsed_seconds=elapsed_final,
+                    source_url=url
+                )
+
                 return final_path
 
-            # If here => no valid final found; try next
+            # No final file from this attempt.
+            last_exception = RuntimeError(
+                "yt-dlp did not produce a final file"
+            )
 
-            last_exception = RuntimeError("yt-dlp did not produce a final file")
         except Exception as e:
+
             last_exception = e
-            # If known Shorts/player-response pattern, log & try next variant
+
             msg = str(e).lower()
-            if "failed to extract any player response" in msg or "sabr" in msg or "extraction failed" in msg:
-                log.debug("Detected player-response / SABR issue; trying next extractor variant. err=%s", e)
-                time.sleep(0.4)
+
+            # -------------------------------------------------
+            # YouTube extraction/player-response problems:
+            # try the next player client.
+            # -------------------------------------------------
+            if any(
+                phrase in msg
+                for phrase in (
+                    "failed to extract any player response",
+                    "sabr",
+                    "extraction failed",
+                    "no supported javascript runtime",
+                    "challenge solving failed",
+                    "login_required",
+                    "sign in to confirm",
+                    "only images are available",
+                )
+            ):
+                log.debug(
+                    "YouTube extraction issue detected; "
+                    "trying next player variant. "
+                    "variant=%s error=%s",
+                    variant,
+                    e
+                )
+
+                time.sleep(0.5)
                 continue
-            # If connection reset like errors, re-raise to let top-level handle HTTP fallback
-            if any(k in msg for k in ("connectionreset", "connection reset by peer", "read timed out", "timed out")):
-                log.debug("Connection reset-like error: %s", e)
+
+            # -------------------------------------------------
+            # Network timeout/reset:
+            # allow outer fallback handling.
+            # -------------------------------------------------
+            if any(
+                phrase in msg
+                for phrase in (
+                    "connectionreset",
+                    "connection reset by peer",
+                    "read timed out",
+                    "timed out",
+                    "too many requests",
+                    "http error 429",
+                )
+            ):
+                log.debug(
+                    "Connection/rate-limit error: %s",
+                    e
+                )
+
+                # For YouTube we still try the next
+                # player-client variant first.
+                if is_youtube:
+                    time.sleep(1.0)
+                    continue
+
                 raise
-            log.debug("yt-dlp attempt failed with variant %s: %s", variant, e)
+
+            log.debug(
+                "yt-dlp attempt failed with variant "
+                "%s: %s",
+                variant,
+                e
+            )
+
             time.sleep(0.5)
             continue
 
-    # exhaustively tried all variants
-    log.debug("All extractor variants exhausted; last_exception=%s", last_exception)
-    # produce verbose log for debugging
+    # ---------------------------------------------------------
+    # All variants failed.
+    # ---------------------------------------------------------
+    log.debug(
+        "All yt-dlp variants exhausted; "
+        "last_exception=%s",
+        last_exception
+    )
+
+    # Create a verbose diagnostic log.
     try:
-        verbose_log = create_verbose_log(url, reason=str(last_exception))
-        log.info("Created verbose debug log: %s", verbose_log)
+        verbose_log = create_verbose_log(
+            url,
+            reason=str(last_exception)
+        )
+
+        log.info(
+            "Created verbose debug log: %s",
+            verbose_log
+        )
+
     except Exception as e:
-        log.debug("Failed to create verbose log: %s", e)
+        log.debug(
+            "Failed to create verbose log: %s",
+            e
+        )
+
     return None
 
 # ------------------------------------
@@ -938,91 +1390,307 @@ def download_image(url: str, out_dir: Path, force: bool=False, max_retries: int=
 # ------------------------------------
 # Top-level handler for a given URL
 # ------------------------------------
-def handle_url(url: str, batch_mode: bool=False):
+def handle_url(url: str, batch_mode: bool = False):
     url = url.strip()
     if not url:
         return
+
     print(f"\nProcessing: {url}")
     base = url.split("?")[0].lower()
 
-    # direct image extensions
+    # ---------------------------------------------------------
+    # 1. DIRECT IMAGE URL
+    # ---------------------------------------------------------
     if any(base.endswith(ext) for ext in IMAGE_EXTS):
         try:
             download_image(url, IMAGES_DIR, force=True)
             return
         except Exception as e:
-            log.debug("direct image extension handling failed: %s", e)
+            log.debug("Direct image extension handling failed: %s", e)
 
-    # HEAD check
+    # ---------------------------------------------------------
+    # 2. YOUTUBE / YOUTUBE SHORTS
+    #
+    # IMPORTANT:
+    # Never send YouTube pages to the generic HTML image scanner.
+    # YouTube pages contain thumbnails and other images, which can
+    # otherwise be incorrectly downloaded as pictures.
+    # ---------------------------------------------------------
+    is_youtube = (
+        "youtube.com/" in base
+        or "youtu.be/" in base
+        or "youtube-nocookie.com/" in base
+    )
+
+    if is_youtube:
+        print("YouTube URL detected -> using yt-dlp video downloader.")
+
+        cookies_opts = get_cookies_opts()
+
+        try:
+            # First attempt: probe yt-dlp so the format menu can be shown.
+            supported, probe = is_supported_by_ytdlp(
+                url,
+                cookies_opts=cookies_opts
+            )
+
+            # Even if the probe fails, DO NOT fall back to HTML image
+            # scraping. The robust downloader itself has additional
+            # player-client fallback logic.
+            if supported:
+                result = download_video_with_yt_dlp(
+                    url,
+                    VIDEOS_DIR,
+                    probe_info=probe,
+                    batch_mode=batch_mode
+                )
+
+                if result:
+                    return
+
+                log.warning(
+                    "yt-dlp probe succeeded but no final video was produced."
+                )
+
+            else:
+                log.warning(
+                    "Initial yt-dlp probe failed for YouTube URL. "
+                    "Trying yt-dlp directly with its fallback clients."
+                )
+
+                # Direct call is important here. download_video_with_yt_dlp()
+                # itself has multiple player_client variants.
+                result = download_video_with_yt_dlp(
+                    url,
+                    VIDEOS_DIR,
+                    probe_info=None,
+                    batch_mode=batch_mode
+                )
+
+                if result:
+                    return
+
+        except Exception as e:
+            log.exception("YouTube yt-dlp handling failed: %s", e)
+
+        # Optional final HTTP fallback.
+        # Crucially, NEVER call scan_html_for_media() for YouTube.
+        try:
+            f = curl_fallback(url, VIDEOS_DIR)
+
+            if f:
+                print_and_log_summary(
+                    Path(f),
+                    {},
+                    elapsed_seconds=_DOWNLOAD_ELAPSED.get(str(f)),
+                    source_url=url
+                )
+                return
+
+        except Exception as e:
+            log.debug("YouTube curl fallback failed: %s", e)
+
+        print(
+            "YouTube download failed. "
+            "No image fallback will be attempted."
+        )
+        return
+
+    # ---------------------------------------------------------
+    # 3. NON-YOUTUBE URL: HEAD CHECK
+    #
+    # This preserves your existing direct-image behavior.
+    # ---------------------------------------------------------
     try:
-        r = _shared_session.head(url, allow_redirects=True, timeout=10, headers=get_headers(url))
+        r = _shared_session.head(
+            url,
+            allow_redirects=True,
+            timeout=10,
+            headers=get_headers(url)
+        )
+
         ctype = r.headers.get("Content-Type", "").lower()
+
         if ctype.startswith("image/"):
             download_image(url, IMAGES_DIR, force=True)
             return
+
     except Exception:
         pass
 
+    # ---------------------------------------------------------
+    # 4. NORMAL yt-dlp PROBE
+    #
+    # Instagram and other yt-dlp-supported video sites come here.
+    # ---------------------------------------------------------
     cookies_opts = get_cookies_opts()
-    supported, probe = is_supported_by_ytdlp(url, cookies_opts=cookies_opts)
+
+    supported, probe = is_supported_by_ytdlp(
+        url,
+        cookies_opts=cookies_opts
+    )
+
     if supported:
-        # use robust wrapper (yt-dlp then fallbacks)
         try:
-            res = download_video_with_yt_dlp(url, VIDEOS_DIR, probe_info=probe, batch_mode=batch_mode)
-            if res:
+            result = download_video_with_yt_dlp(
+                url,
+                VIDEOS_DIR,
+                probe_info=probe,
+                batch_mode=batch_mode
+            )
+
+            if result:
                 return
-            # fallen through; attempt scan fallback
-            log.debug("yt-dlp reported supported but did not yield final file; scanning page")
+
+            log.debug(
+                "yt-dlp reported supported but did not yield "
+                "a final file; scanning page."
+            )
+
             vids, imgs = scan_html_for_media(url)
+
         except Exception as e:
-            log.debug("download_video_with_yt_dlp exception: %s", e)
-            # try HTTP fallback via curl
+            log.debug(
+                "download_video_with_yt_dlp exception: %s",
+                e
+            )
+
+            # HTTP fallback for non-YouTube URLs.
             try:
                 f = curl_fallback(url, VIDEOS_DIR)
+
                 if f:
-                    print_and_log_summary(Path(f), {}, elapsed_seconds=_DOWNLOAD_ELAPSED.get(str(f)), source_url=url)
+                    print_and_log_summary(
+                        Path(f),
+                        {},
+                        elapsed_seconds=_DOWNLOAD_ELAPSED.get(str(f)),
+                        source_url=url
+                    )
                     return
+
             except Exception:
                 pass
+
             vids, imgs = scan_html_for_media(url)
+
     else:
+        # -----------------------------------------------------
+        # 5. GENERIC HTML FALLBACK
+        #
+        # This remains available for non-YouTube pages.
+        # -----------------------------------------------------
         vids, imgs = scan_html_for_media(url)
 
-    # handle discovered videos
+    # ---------------------------------------------------------
+    # 6. HANDLE DISCOVERED VIDEOS
+    # ---------------------------------------------------------
     if vids:
         for v in vids:
             try:
                 lv = v.split("?")[0].lower()
-                # direct file
-                if any(lv.endswith(ext) for ext in (".mp4", ".webm", ".mkv", ".mov", ".ts")):
-                    dest = direct_stream_download(v, out_dir=VIDEOS_DIR, max_retries=2)
+
+                # Direct video file
+                if any(
+                    lv.endswith(ext)
+                    for ext in (
+                        ".mp4",
+                        ".webm",
+                        ".mkv",
+                        ".mov",
+                        ".ts"
+                    )
+                ):
+                    dest = direct_stream_download(
+                        v,
+                        out_dir=VIDEOS_DIR,
+                        max_retries=2
+                    )
+
                     if dest:
-                        print_and_log_summary(dest, {}, elapsed_seconds=_DOWNLOAD_ELAPSED.get(str(dest)), source_url=v)
-                        continue
-                # m3u8 -> yt-dlp usually handles well
-                if ".m3u8" in lv or lv.endswith(".m3u8"):
-                    download_video_with_yt_dlp(v, VIDEOS_DIR, probe_info=None, batch_mode=batch_mode)
+                        print_and_log_summary(
+                            dest,
+                            {},
+                            elapsed_seconds=_DOWNLOAD_ELAPSED.get(
+                                str(dest)
+                            ),
+                            source_url=v
+                        )
+
                     continue
-                # otherwise attempt yt-dlp
-                sub_supported, sub_info = is_supported_by_ytdlp(v, cookies_opts=cookies_opts)
+
+                # HLS playlist
+                if ".m3u8" in lv or lv.endswith(".m3u8"):
+                    download_video_with_yt_dlp(
+                        v,
+                        VIDEOS_DIR,
+                        probe_info=None,
+                        batch_mode=batch_mode
+                    )
+                    continue
+
+                # Try yt-dlp for other discovered video links.
+                sub_supported, sub_info = is_supported_by_ytdlp(
+                    v,
+                    cookies_opts=cookies_opts
+                )
+
                 if sub_supported:
-                    download_video_with_yt_dlp(v, VIDEOS_DIR, probe_info=sub_info, batch_mode=batch_mode)
+                    download_video_with_yt_dlp(
+                        v,
+                        VIDEOS_DIR,
+                        probe_info=sub_info,
+                        batch_mode=batch_mode
+                    )
                 else:
-                    # try direct fallback for discovered link
-                    f = direct_stream_download(v, VIDEOS_DIR, max_retries=2)
+                    # Direct fallback
+                    f = direct_stream_download(
+                        v,
+                        VIDEOS_DIR,
+                        max_retries=2
+                    )
+
                     if f:
-                        print_and_log_summary(f, {}, elapsed_seconds=_DOWNLOAD_ELAPSED.get(str(f)), source_url=v)
+                        print_and_log_summary(
+                            f,
+                            {},
+                            elapsed_seconds=_DOWNLOAD_ELAPSED.get(
+                                str(f)
+                            ),
+                            source_url=v
+                        )
+
             except Exception as e:
-                log.debug("error handling discovered video link %s: %s", v, e)
-    # handle discovered images (gallery)
+                log.debug(
+                    "Error handling discovered video link %s: %s",
+                    v,
+                    e
+                )
+
+    # ---------------------------------------------------------
+    # 7. HANDLE DISCOVERED IMAGES / GALLERIES
+    # ---------------------------------------------------------
     if imgs:
         for img in imgs:
             try:
-                download_image(img, IMAGES_DIR, force=False)
+                download_image(
+                    img,
+                    IMAGES_DIR,
+                    force=False
+                )
+
             except Exception as e:
-                log.debug("error downloading discovered image %s: %s", img, e)
+                log.debug(
+                    "Error downloading discovered image %s: %s",
+                    img,
+                    e
+                )
+
+    # ---------------------------------------------------------
+    # 8. NOTHING FOUND
+    # ---------------------------------------------------------
     if not vids and not imgs:
         print("No media found on the page.")
+
 
 # ------------------------------------
 # Input parsing helpers
