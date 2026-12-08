@@ -357,101 +357,282 @@ def progress_hook(d: dict):
 # ------------------------------------
 # Choose quality/menu (interactive)
 # ------------------------------------
+
 def choose_quality_menu(info: dict) -> str:
     formats = info.get("formats") or []
-    # Filter out storyboards & tiny thumbnails
-    def junk(f):
-        fid = str(f.get("format_id") or "")
-        if "storyboard" in fid or "thumbnail" in fid or f.get("filesize") and f.get("filesize") < 2000:
+
+    # Default format selection
+    DEFAULT_FORMAT = "bestvideo+bestaudio/best"
+
+    def is_junk(f):
+        fid = str(f.get("format_id") or "").lower()
+
+        if "storyboard" in fid or "thumbnail" in fid:
             return True
+
+        filesize = f.get("filesize") or f.get("filesize_approx")
+
+        if filesize is not None:
+            try:
+                if float(filesize) < 2000:
+                    return True
+            except (ValueError, TypeError):
+                pass
+
         return False
+
+    def get_resolution(f):
+        width = f.get("width")
+        height = f.get("height")
+
+        # Standard yt-dlp width/height metadata
+        if width and height:
+            return f"{int(width)}x{int(height)}"
+
+        # Try resolution field
+        resolution = f.get("resolution")
+        if resolution and resolution != "unknown":
+            return str(resolution)
+
+        # Try parsing format strings such as 720p or 1920x1080
+        for value in (f.get("format"), f.get("format_note")):
+            if not value:
+                continue
+
+            value = str(value)
+
+            import re
+
+            match = re.search(r"(\d{3,4})\s*x\s*(\d{3,4})", value)
+
+            if match:
+                return f"{match.group(1)}x{match.group(2)}"
+
+            match = re.search(r"(\d{3,4})p", value, re.IGNORECASE)
+
+            if match:
+                return f"{match.group(1)}p"
+
+        if height:
+            return f"{height}p"
+
+        return "Unknown"
+
+    def get_fps(f):
+        fps = f.get("fps") or f.get("tbr_fps")
+
+        if fps:
+            try:
+                return f"{float(fps):g}"
+            except (ValueError, TypeError):
+                return str(fps)
+
+        return "Unknown"
+
+    def get_codec(f, key):
+        codec = f.get(key)
+
+        if not codec or codec == "none":
+            return "None"
+
+        return str(codec)
+
+    def get_size(f):
+        size = f.get("filesize") or f.get("filesize_approx")
+
+        if size:
+            try:
+                return fmt_size(size)
+            except Exception:
+                pass
+
+        return "Unknown"
+
+    def get_label(f):
+        note = f.get("format_note")
+        fmt = f.get("format")
+        ext = f.get("ext") or "Unknown"
+
+        if note:
+            return str(note)
+
+        if fmt:
+            return str(fmt)[:35]
+
+        return str(ext).upper()
 
     video_audio = []
     video_only = []
     audio_only = []
     other = []
+
     idx_map = {}
     idx = 1
+
     for f in formats:
-        if junk(f):
+        if is_junk(f):
             continue
-        has_video = bool(f.get("vcodec") and f.get("vcodec") != "none")
-        has_audio = bool(f.get("acodec") and f.get("acodec") != "none")
-        label = f.get("format_note") or f.get("format") or (f.get("height") and f"{f.get('height')}p") or f.get("ext")
-        size = fmt_size(f.get("filesize") or f.get("filesize_approx"))
-        fps = f.get("fps") or "?"
-        entry = {"id": f.get("format_id"), "label": label, "size": size, "fps": fps, "has_video": has_video, "has_audio": has_audio, "orig": f}
+
+        has_video = bool(
+            f.get("vcodec") and f.get("vcodec") != "none"
+        )
+
+        has_audio = bool(
+            f.get("acodec") and f.get("acodec") != "none"
+        )
+
+        entry = {
+            "id": f.get("format_id"),
+            "label": get_label(f),
+            "resolution": get_resolution(f) if has_video else "Audio only",
+            "ext": (f.get("ext") or "Unknown").upper(),
+            "size": get_size(f),
+            "fps": get_fps(f) if has_video else "N/A",
+            "vcodec": get_codec(f, "vcodec"),
+            "acodec": get_codec(f, "acodec"),
+            "has_video": has_video,
+            "has_audio": has_audio,
+            "orig": f
+        }
+
         if has_video and has_audio:
             video_audio.append(entry)
+
         elif has_video and not has_audio:
             video_only.append(entry)
+
         elif has_audio and not has_video:
             audio_only.append(entry)
+
         else:
             other.append(entry)
 
     def print_section(title, items):
         nonlocal idx
+
         if not items:
             return
+
         print(f"\n{title}:")
+
         for it in items:
-            print(f" {idx:2d}. {it['label']:<12} | Audio: {'Yes' if it['has_audio'] else 'No':3} | {it['size']:<8} | {it['fps']}fps")
+            audio = "Yes" if it["has_audio"] else "No"
+
+            print(f" {idx:2d}. {it['id']} | {it['label']} | {it['resolution']} | {it['size']} | Audio: {audio} | {it['fps']}fps | V: {it['vcodec']} | A: {it['acodec']}")
+
             idx_map[idx] = it
             idx += 1
 
-    print("\nAvailable formats:")
-    print_section("Video + Audio (recommended)", video_audio)
-    print_section("Video-only (will auto-add audio)", video_only)
-    print_section("Audio-only (explicit - requires confirmation)", audio_only)
-    print_section("Other formats", other)
-    print("\nOptions:")
-    print(" - Enter the number to choose that format.")
-    print(" - Press Enter to select the default (BEST video+audio).")
+    print("\n" + "=" * 95)
+    print("                    AVAILABLE VIDEO FORMATS")
+    print("=" * 95)
+
+    print_section("VIDEO + AUDIO (recommended)", video_audio)
+    print_section("VIDEO ONLY (audio can be merged)", video_only)
+    print_section("AUDIO ONLY (confirmation required)", audio_only)
+    print_section("OTHER FORMATS", other)
+
+    print("\n" + "=" * 95)
+    print("OPTIONS")
+    print("=" * 95)
+    print("Enter a format number to select it.")
+    print("Press Enter to download the best available quality.")
+
     choice = input("\nEnter choice (number / Enter): ").strip()
+
     if not choice:
-        return "bestvideo+bestaudio/best"
+        return DEFAULT_FORMAT
+
     try:
         n = int(choice)
-    except Exception:
-        print("Invalid input; defaulting to bestvideo+bestaudio/best")
-        return "bestvideo+bestaudio/best"
+    except ValueError:
+        print("Invalid input; using best available quality.")
+        return DEFAULT_FORMAT
+
     sel = idx_map.get(n)
+
     if not sel:
-        print("Choice not found; defaulting to bestvideo+bestaudio/best")
-        return "bestvideo+bestaudio/best"
-    # If user selected video-only, offer audio selection
+        print("Choice not found; using best available quality.")
+        return DEFAULT_FORMAT
+
+    # VIDEO ONLY: offer audio selection
     if sel["has_video"] and not sel["has_audio"]:
-        # gather audio-only options
+
         audio_entries = []
+
         for f in formats:
-            if f.get("acodec") and f.get("acodec") != "none" and not (f.get("vcodec") and f.get("vcodec") != "none"):
-                audio_entries.append((f.get("format_id"), f.get("format_note") or f.get("ext"), fmt_size(f.get("filesize") or f.get("filesize_approx"))))
+            if is_junk(f):
+                continue
+
+            has_v = bool(f.get("vcodec") and f.get("vcodec") != "none")
+            has_a = bool(f.get("acodec") and f.get("acodec") != "none")
+
+            if has_a and not has_v:
+                audio_entries.append({
+                    "id": f.get("format_id"),
+                    "label": f.get("format_note") or f.get("ext") or "Audio",
+                    "size": get_size(f)
+                })
+
         if audio_entries:
-            print("\nMultiple audio tracks available. You may choose one to merge with the selected video.")
-            print("Press Enter to use best audio automatically.")
+
+            print("\nAvailable audio tracks:")
+            print("Press Enter to automatically select the best audio.")
+
             for i, a in enumerate(audio_entries, start=1):
-                print(f" {i:2d}. {a[1]:<12} | {a[2]}")
-            pick = input("\nEnter audio number to merge (Enter = best audio): ").strip()
+                print(
+                    f" {i:2d}. "
+                    f"ID: {str(a['id']):<12} | "
+                    f"{a['label']:<15} | "
+                    f"{a['size']}"
+                )
+
+            pick = input(
+                "\nEnter audio number (Enter = best audio): "
+            ).strip()
+
             if not pick:
                 return f"{sel['id']}+bestaudio/best"
+
             try:
                 p = int(pick) - 1
-                audio_id = audio_entries[p][0]
+
+                if p < 0 or p >= len(audio_entries):
+                    raise ValueError
+
+                audio_id = audio_entries[p]["id"]
+
                 return f"{sel['id']}+{audio_id}"
-            except Exception:
-                print("Invalid audio choice, using best audio.")
+
+            except (ValueError, TypeError):
+                print("Invalid audio choice; using best audio.")
                 return f"{sel['id']}+bestaudio/best"
-        else:
-            return f"{sel['id']}+bestaudio/best"
-    # If selected audio-only, confirm
+
+        return f"{sel['id']}+bestaudio/best"
+
+    # AUDIO ONLY: require confirmation
     if sel["has_audio"] and not sel["has_video"]:
-        confirm = input(f"\nYou selected audio-only: {sel['label']} ({sel['size']}). Download audio only? (y/N): ").strip().lower()
+
+        confirm = input(
+            f"\nAudio-only format selected: "
+            f"{sel['label']} ({sel['size']}). "
+            f"Download audio only? (y/N): "
+        ).strip().lower()
+
         if confirm in ("y", "yes"):
             return sel["id"]
-        print("Canceled audio-only choice; defaulting to bestvideo+bestaudio/best")
-        return "bestvideo+bestaudio/best"
-    return sel["id"]
+
+        print("Canceled; using best available video and audio.")
+        return DEFAULT_FORMAT
+
+    # Combined video + audio
+    if sel["has_video"] and sel["has_audio"]:
+        return sel["id"]
+
+    print("This format has no detectable video/audio stream.")
+    print("Using best available quality.")
+
+    return DEFAULT_FORMAT
 
 # ------------------------------------
 # Direct file download (requests streaming)
